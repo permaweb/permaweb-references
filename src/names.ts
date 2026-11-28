@@ -341,14 +341,17 @@ export function parseCarrierState(value: unknown): CarrierState {
 	const raw = unwrapState(value);
 	const device = text(raw['execution-device'] ?? raw.device);
 	const totalSupply = integer(raw['total-supply']);
-	const balances = stringRecord(raw.balances);
+	const balances = walletKeyed(stringRecord(raw.balances));
 	if (!CARRIER_DEVICES.has(device) || totalSupply !== 1 || !balances) {
 		throw new TypeError('invalid-carrier-state');
 	}
 
 	const orders: Record<string, SwapOrder> = {};
 	if (isRecord(raw.orders)) {
-		for (const [id, held] of Object.entries(raw.orders)) {
+		for (const [key, held] of Object.entries(raw.orders)) {
+			// HyperBEAM 0.11 lowercases map keys; the order's own `order-id` keeps the exact id.
+			const exact = isRecord(held) ? text(held['order-id']) : '';
+			const id = exact.toLowerCase() === key && exact !== key ? exact : key;
 			const order = parseSwapOrder(id, held);
 			if (order) orders[id] = order;
 		}
@@ -369,8 +372,8 @@ export function parseCarrierState(value: unknown): CarrierState {
 export function parseSwapOrder(id: string, value: unknown): SwapOrder | null {
 	if (!isArweaveId(id) || !isRecord(value)) return null;
 	const orderId = text(value['order-id']);
-	const creator = text(value.creator);
-	const recipient = text(value.recipient);
+	const creator = walletAddress(value.creator);
+	const recipient = walletAddress(value.recipient);
 	const asking = amount(value.asking);
 	const deposit = amount(value.deposit) ?? '0';
 	const minimumFee = amount(value['minimum-fee']) ?? '0';
@@ -392,7 +395,7 @@ export function parseSwapOrder(id: string, value: unknown): SwapOrder | null {
 		return null;
 	}
 
-	const buyer = text(value.buyer);
+	const buyer = walletAddress(value.buyer);
 	const reservedUntil = integer(value['reserved-until']);
 	const paymentTx = text(value['payment-tx']);
 
@@ -952,6 +955,37 @@ function shouldQuoteIntegerToken(token: string): boolean {
 
 function isDigit(value: string): boolean {
 	return value >= '0' && value <= '9';
+}
+
+/**
+ * A wallet as carrier state names it: a plain address, or HyperBEAM 0.11's
+ * `uri-did-ar-<lowercase address><9 base-36 digits>`, whose digits hold the
+ * address's 43 case bits and 3 type bits (an odd type is a message id, not a
+ * wallet). Anything else is returned as it is.
+ */
+export function carrierWalletAddress(value: string): string {
+	const match = /^uri-did-ar-([a-z0-9-]{43})([a-z0-9]{9})$/.exec(value);
+	if (!match) return value;
+	let packed = 0n;
+	for (const digit of match[2]!) packed = packed * 36n + BigInt(Number.parseInt(digit, 36));
+	if (packed >= 1n << 46n || (packed & 1n) !== 0n) return value;
+	let address = '';
+	for (let index = 0; index < 43; index++) {
+		const character = match[1]![index]!;
+		const marked = ((packed >> BigInt(45 - index)) & 1n) !== 0n;
+		if (marked && /[0-9]/.test(character)) return value;
+		address += marked ? (character === '-' ? '_' : character.toUpperCase()) : character;
+	}
+	return isArweaveId(address) ? address : value;
+}
+
+function walletAddress(value: unknown): string {
+	return carrierWalletAddress(text(value));
+}
+
+function walletKeyed(record: Record<string, string> | null): Record<string, string> | null {
+	if (!record) return null;
+	return Object.fromEntries(Object.entries(record).map(([key, held]) => [carrierWalletAddress(key), held]));
 }
 
 function stringRecord(value: unknown): Record<string, string> | null {
