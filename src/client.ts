@@ -2,7 +2,13 @@ import type { Address, NameType, OwnedName, OwnedReference, ResolvedName, Resolv
 import { authorityOf, isInit } from './identity.js';
 import { currentState, effectiveValue } from './compute.js';
 import { buildInit, buildSet, DEVICE } from './messages.js';
-import { discoverSets, discoverReferencesByAuthority, fetchMessageById, PHASE2_BOOTSTRAP_OWNER } from './discovery.js';
+import {
+	discoverSets,
+	discoverReferencesByAuthority,
+	fetchMessageById,
+	PHASE2_BOOTSTRAP_OWNER,
+	type ReferenceScanTruncation,
+} from './discovery.js';
 import { parseNamespace, type Namespace } from './namespace.js';
 import {
 	findEscrowedNamesCarriers,
@@ -78,6 +84,8 @@ export interface FindNamesByOwnerOptions {
 	maxAttempts?: number;
 	retryBaseDelay?: number;
 	onCarrierError?: (error: unknown, carrier: { name: string; processId: string }) => void;
+	/** Called when the scan of the wallet's legacy references ran out of page budget before its end. */
+	onReferencesTruncated?: (truncation: ReferenceScanTruncation) => void;
 }
 
 export type CarrierPurchaseCostEstimate = {
@@ -201,12 +209,16 @@ export class ReferenceClient {
 	 * its name pulled from the namespace (null if the reference is not in it), its
 	 * recorded value, and `name-source` / `date-registered` metadata when present.
 	 */
-	async findReferences(authority: Address): Promise<OwnedReference[]> {
+	async findReferences(
+		authority: Address,
+		options: { onTruncated?: (truncation: ReferenceScanTruncation) => void } = {}
+	): Promise<OwnedReference[]> {
 		const refs = await discoverReferencesByAuthority({
 			endpoint: this.graphql,
 			fetch: this.fetchImpl,
 			authority,
 			trustedPublishers: this.trustedPublishers,
+			onTruncated: options.onTruncated,
 		});
 		const ns = await this.loadNamespace();
 		return refs.map((r) => ({
@@ -241,7 +253,12 @@ export class ReferenceClient {
 		options: FindNamesByOwnerOptions = {}
 	): Promise<OwnedName[]> {
 		const types = normalizeOwnerNameTypes(options.types);
-		const { referenceRecords, carrierCandidates } = await this.ownerNameCandidates(authority, types, options.signal);
+		const { referenceRecords, carrierCandidates } = await this.ownerNameCandidates(
+			authority,
+			types,
+			options.signal,
+			options.onReferencesTruncated
+		);
 		let latest: OwnedName[] = [];
 		let latestKey: string | undefined;
 		const emit = (records: OwnedName[]) => {
@@ -270,15 +287,28 @@ export class ReferenceClient {
 	private async ownerNameCandidates(
 		authority: Address,
 		types: Set<NameType>,
-		signal?: AbortSignal
+		signal?: AbortSignal,
+		onReferencesTruncated?: (truncation: ReferenceScanTruncation) => void
 	): Promise<{ referenceRecords: OwnedName[]; carrierCandidates: OwnerCarrierCandidate[] }> {
 		const includeLegacy = types.has('legacy-reference');
 		const includeCarrier = types.has('carrier');
-		const [refs, ns] = await Promise.all([
-			includeLegacy ? this.findReferences(authority) : Promise.resolve([]),
-			this.loadNamespace(),
+		const namespaceRead = Promise.resolve(this.loadNamespace()).then((ns) => ns ?? { names: {}, byReference: {} });
+		// Carrier discovery needs only the namespace, so it runs while the legacy reference scan does.
+		const carrierOptions = { graphql: this.graphql, fetch: this.fetchImpl, signal };
+		const carriersRead = includeCarrier
+			? namespaceRead.then((namespace) =>
+					Promise.all([
+						findOwnedNamesCarriers(namespace, authority, carrierOptions),
+						findPurchasedNamesCarriers(namespace, authority, carrierOptions),
+						findEscrowedNamesCarriers(namespace, authority, carrierOptions),
+					])
+				)
+			: undefined;
+		carriersRead?.catch(() => undefined);
+		const [refs, namespace] = await Promise.all([
+			includeLegacy ? this.findReferences(authority, { onTruncated: onReferencesTruncated }) : Promise.resolve([]),
+			namespaceRead,
 		]);
-		const namespace = ns ?? { names: {}, byReference: {} };
 		const referenceEntries = includeLegacy
 			? findNamesNamespaceEntries(
 					namespace,
@@ -311,12 +341,7 @@ export class ReferenceClient {
 			};
 		}
 
-		const carrierOptions = { graphql: this.graphql, fetch: this.fetchImpl, signal };
-		const [ownedCarriers, purchasedCarriers, escrowedCarriers] = await Promise.all([
-			findOwnedNamesCarriers(namespace, authority, carrierOptions),
-			findPurchasedNamesCarriers(namespace, authority, carrierOptions),
-			findEscrowedNamesCarriers(namespace, authority, carrierOptions),
-		]);
+		const [ownedCarriers, purchasedCarriers, escrowedCarriers] = await carriersRead!;
 		const candidates = new Map<string, { name: string; processId: string; initialValue?: string; initialHolder?: string }>();
 		for (const carrier of ownedCarriers) {
 			candidates.set(carrier.processId, {

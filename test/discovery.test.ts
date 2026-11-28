@@ -1,4 +1,4 @@
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
 import {
 	buildAuthorityInitsQuery,
 	buildSetQuery,
@@ -175,5 +175,61 @@ describe('discoverReferencesByAuthority', () => {
 
 		const refs = await discoverReferencesByAuthority({ endpoint: 'https://gw/graphql', fetch: fetchImpl, authority: 'AUTH' });
 		expect(refs.map((r) => r.id).sort()).toEqual(['bootstrap-init', 'owned-init']);
+	});
+});
+
+describe('discoverReferencesByAuthority over many pages', () => {
+	/** A gateway with `count` inits for AUTH, 100 a page, that applies `owners` when the query names it. */
+	function listing(count: number, foreign = 0) {
+		const rows = [
+			...Array.from({ length: count }, (_, index) => node(`ref-${index}`, PHASE2_BOOTSTRAP_OWNER, { device: 'reference@1.0', authority: 'AUTH' }, 10)),
+			...Array.from({ length: foreign }, (_, index) => node(`foreign-${index}`, 'MINER', { device: 'reference@1.0', authority: 'AUTH' }, 9)),
+		];
+		const queries: string[] = [];
+		const fetchImpl = (async (_url: string, init?: RequestInit) => {
+			const { query } = JSON.parse(String(init?.body)) as { query: string };
+			queries.push(query);
+			const owners = /owners: (\[[^\]]*\])/.exec(query)?.[1];
+			const allowed = owners ? new Set(JSON.parse(owners) as string[]) : undefined;
+			const matching = rows.filter((row) => !allowed || allowed.has(row.owner!.address!));
+			const after = /after: "([^"]+)"/.exec(query)?.[1];
+			const start = after ? matching.findIndex((row) => row.id === after) + 1 : 0;
+			const page = matching.slice(start, start + 100);
+			return Response.json({
+				data: { transactions: { pageInfo: { hasNextPage: start + 100 < matching.length }, edges: page.map((row) => ({ cursor: row.id, node: row })) } },
+			});
+		}) as unknown as typeof fetch;
+		return { fetchImpl, queries };
+	}
+
+	it('asks only for inits its trusted publishers or the authority signed, so others cost nothing', async () => {
+		const { fetchImpl, queries } = listing(16, 53_000);
+		const refs = await discoverReferencesByAuthority({ endpoint: 'https://gw/graphql', fetch: fetchImpl, authority: 'AUTH' });
+		expect(refs).toHaveLength(16);
+		expect(queries).toHaveLength(1);
+		expect(queries[0]).toContain(`owners: ${JSON.stringify(['AUTH', PHASE2_BOOTSTRAP_OWNER])}`);
+	});
+
+	it('reads past the former 100-page cap', async () => {
+		expect(
+			await discoverReferencesByAuthority({ endpoint: 'https://gw/graphql', fetch: listing(15_050).fetchImpl, authority: 'AUTH' })
+		).toHaveLength(15_050);
+	});
+
+	it('reports a scan that ran out of its page budget instead of hiding it', async () => {
+		const onTruncated = vi.fn();
+		const refs = await discoverReferencesByAuthority({
+			endpoint: 'https://gw/graphql',
+			fetch: listing(2_500).fetchImpl,
+			authority: 'AUTH',
+			maxPages: 20,
+			onTruncated,
+		});
+		expect(refs).toHaveLength(2_000);
+		expect(onTruncated).toHaveBeenCalledWith({ authority: 'AUTH', pages: 20, references: 2_000 });
+
+		const complete = vi.fn();
+		await discoverReferencesByAuthority({ endpoint: 'https://gw/graphql', fetch: listing(2_000).fetchImpl, authority: 'AUTH', maxPages: 20, onTruncated: complete });
+		expect(complete).not.toHaveBeenCalled();
 	});
 });

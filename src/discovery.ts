@@ -136,11 +136,18 @@ export interface DiscoveredReference {
 }
 
 /** Find bootstrap inits that explicitly carry `authority=<authority>`. */
-export function buildAuthorityInitsQuery(args: { authority: Address; first?: number; after?: string }): string {
-	const { authority, first = 100, after } = args;
+export function buildAuthorityInitsQuery(args: {
+	authority: Address;
+	first?: number;
+	after?: string;
+	/** Publishers whose inits count; rows from anyone else are left out by the gateway. */
+	owners?: Address[];
+}): string {
+	const { authority, first = 100, after, owners } = args;
 	const afterArg = after ? `, after: ${JSON.stringify(after)}` : '';
+	const ownersArg = owners?.length ? `\n    owners: ${JSON.stringify(owners)},` : '';
 	return `query {
-  transactions(
+  transactions(${ownersArg}
     tags: [
       { name: "authority", values: ${JSON.stringify([authority])} }
     ],
@@ -165,25 +172,49 @@ export function buildAuthorityQuery(args: { authority: Address; first?: number; 
  * GQL is discovery only. Each candidate is reconstructed and kept only when it
  * is a true reference init whose authority tag and publisher match.
  */
+/** Pages a scan of a wallet's references may read in all, unless the caller sets `maxPages`. */
+export const AUTHORITY_SCAN_PAGE_BUDGET = 1000;
+
+/** A scan that stopped at its page budget before the gateway's last page. */
+export interface ReferenceScanTruncation {
+	authority: Address;
+	pages: number;
+	references: number;
+}
+
 export async function discoverReferencesByAuthority(args: {
 	endpoint: string;
 	fetch: typeof fetch;
 	authority: Address;
+	/** Pages to read in all. Default AUTHORITY_SCAN_PAGE_BUDGET. */
 	maxPages?: number;
 	trustedPublishers?: Address[];
+	/** Called when the budget ran out first: the references returned are then not all of them. */
+	onTruncated?: (truncation: ReferenceScanTruncation) => void;
 }): Promise<DiscoveredReference[]> {
-	const { endpoint, fetch: f, authority, maxPages = 100, trustedPublishers = [PHASE2_BOOTSTRAP_OWNER] } = args;
-	const refs = new Map<string, DiscoveredReference>();
-
-	await collectReferenceInits({
+	const {
 		endpoint,
 		fetch: f,
-		buildQuery: (after?: string) => buildAuthorityInitsQuery({ authority, after }),
+		authority,
+		maxPages = AUTHORITY_SCAN_PAGE_BUDGET,
+		trustedPublishers = [PHASE2_BOOTSTRAP_OWNER],
+	} = args;
+	const refs = new Map<string, DiscoveredReference>();
+	// Only inits these publishers signed are kept, so the query asks for no others. A wallet named as
+	// authority on many inits someone else published (kaY... on 53,284 in 34 blocks) then lists only the
+	// few that count (16 for kaY...).
+	const owners = [...new Set([authority, ...trustedPublishers])];
+
+	const { pages, more } = await collectReferenceInits({
+		endpoint,
+		fetch: f,
+		buildQuery: (after?: string) => buildAuthorityInitsQuery({ authority, after, owners }),
 		authority,
 		trustedPublishers,
 		refs,
 		maxPages,
 	});
+	if (more) args.onTruncated?.({ authority, pages, references: refs.size });
 
 	return [...refs.values()];
 }
@@ -207,11 +238,12 @@ async function collectReferenceInits(args: {
 	trustedPublishers: Address[];
 	refs: Map<string, DiscoveredReference>;
 	maxPages: number;
-}): Promise<void> {
+}): Promise<{ pages: number; more: boolean }> {
 	const { endpoint, fetch: f, buildQuery, authority, trustedPublishers, refs, maxPages } = args;
 	const allowedPublishers = new Set([authority, ...trustedPublishers]);
 	let after: string | undefined;
-	for (let page = 0; page < maxPages; page++) {
+	let page = 0;
+	for (; page < maxPages; page++) {
 		const data = await gqlRequest(endpoint, buildQuery(after), f);
 		const edges: { cursor: string; node: GqlNode }[] = data?.transactions?.edges ?? [];
 		for (const e of edges) {
@@ -228,6 +260,7 @@ async function collectReferenceInits(args: {
 			}
 			after = e.cursor;
 		}
-		if (edges.length === 0 || !data?.transactions?.pageInfo?.hasNextPage) break;
+		if (edges.length === 0 || !data?.transactions?.pageInfo?.hasNextPage) return { pages: page + 1, more: false };
 	}
+	return { pages: page, more: true };
 }
