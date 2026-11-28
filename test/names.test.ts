@@ -15,6 +15,7 @@ import {
 	ownerOfCarrier,
 	parseNamesNamespace,
 	parseCarrierState,
+	carrierWalletAddress,
 	readCarrierState,
 	resolveNamesNamespace,
 	resolveNamesNamespaceReference,
@@ -599,5 +600,44 @@ describe('carrier state reads', () => {
 		expect(result.path).toBe('compute');
 		expect(fetcher).toHaveBeenCalledTimes(1);
 		expect(urls[0]).toContain('/compute&max-age=60');
+	});
+});
+
+describe('parseCarrierState with HyperBEAM 0.11 wallet encoding', () => {
+	// HyperBEAM v0.11.1 hb_committer.erl label_test fixture.
+	const ADDRESS = 'kY9RAgTJEImkBpiKgVeXrsGV02T-D4dI3ZvSpnn7HSk';
+	const LABEL = 'uri-did-ar-ky9ragtjeimkbpikgvexrsgv02t-d4di3zvspnn7hsk8xyj2kegg';
+	const EXACT_ORDER = `oXVh4FHGh_${'B'.repeat(33)}`;
+
+	it('decodes uri-did-ar wallets in balances and orders, and restores lowercased order keys', () => {
+		const parsed = parseCarrierState(
+			state({
+				balances: { [LABEL]: '1' },
+				orders: {
+					[EXACT_ORDER.toLowerCase()]: {
+						'order-id': EXACT_ORDER,
+						creator: LABEL,
+						recipient: LABEL,
+						buyer: LABEL,
+						quantity: '1',
+						asking: '100',
+						deadline: '200',
+						status: 'reserved',
+					},
+				},
+			})
+		);
+
+		expect(parsed.balances).toEqual({ [ADDRESS]: '1' });
+		expect(Object.keys(parsed.orders)).toEqual([EXACT_ORDER]);
+		expect(parsed.orders[EXACT_ORDER]).toMatchObject({ creator: ADDRESS, recipient: ADDRESS, buyer: ADDRESS });
+		expect(carrierOwnership(parsed)).toEqual({ address: ADDRESS, status: 'owned' });
+	});
+
+	it('keeps a message id, a reserved type and plain addresses as they are', () => {
+		expect(carrierWalletAddress(`${LABEL.slice(0, -1)}h`)).toBe(`${LABEL.slice(0, -1)}h`);
+		expect(carrierWalletAddress(`${LABEL.slice(0, -9)}zzzzzzzzz`)).toBe(`${LABEL.slice(0, -9)}zzzzzzzzz`);
+		expect(carrierWalletAddress(ADDRESS)).toBe(ADDRESS);
+		expect(parseCarrierState(state()).balances).toEqual({ [HOLDER]: '1' });
 	});
 });
